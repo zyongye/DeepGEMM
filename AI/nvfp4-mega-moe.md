@@ -132,6 +132,16 @@ PYTHONPATH=. python tests/test_nvfp4_mega_moe.py --num-processes 4 --benchmark \
   --output benchmarks/minimax_m3_nvfp4_ep4.json
 ```
 
+A configuration with H=7168, I=5120, 384 routed experts and one shared expert,
+per-token FC1 input scales and a fixed FC2 scale. With four GPUs per node,
+DEP16 is four nodes:
+
+```bash
+PYTHONPATH=. python tests/test_nvfp4_mega_moe.py --num-processes 4 --benchmark \
+  --hidden 7168 --intermediate-hidden 5120 --experts 384 \
+  --x-scales --mid-scale 0.0625 --tokens 64 256 768 1536
+```
+
 The default sweep is M=1,2,4,...,8192 **per rank**. The timed interval contains
 one complete fused kernel, including dispatch and combine. Weight preparation,
 input quantization/copies, buffer allocation, and routing are excluded. CUDA
@@ -178,6 +188,39 @@ Each launch also selects three kernel variants. None changes the output bits:
 `DG_NVFP4_MOE_COMPACT_DISPATCH`, `DG_NVFP4_MOE_BATCHED_SF_PULLS`, and
 `DG_NVFP4_MOE_DECODE_SHAPED` set to 0 or 1 override these choices for tuning.
 `DG_PRINT_CONFIGS=1` prints the selection.
+
+The routed mainloop has three further choices, none of which changes the output
+bits:
+
+- Task groups: routed tasks are claimed N-major within groups of up to four M
+  blocks of one expert, so the blocks of an N tile run at the same time and read
+  each weight tile from HBM once. The ring is sized for groups of up to eight
+  blocks. `DG_NVFP4_MOE_TASK_GROUP` overrides the group size (1 disables it).
+- Wide routed boxes: a stage that carries two routed BLOCK_K tiles is loaded as
+  one TMA box of 128-byte rows (128B swizzle) per operand instead of two boxes of
+  64-byte rows. Partial blocks use `MegaMoEPartialActMaps` (8-row step) to load
+  only the token rows their MMAs read in one TMA, and load only the 128-token
+  scale-factor atoms they need, each atom loaded by one CTA of the pair and
+  multicast to both. `DG_NVFP4_MOE_WIDE_ROUTED_BOX=0` restores the per-tile boxes.
+- Two-tile stages: the host sizes shared memory for as many two-tile stages as
+  fit (instead of deriving them from the single-tile budget) and passes the
+  count to the kernel, which static-asserts that its storage fits the launch
+  size. When one more stage needs the dispatch pull buffers, these shrink
+  (several pulls per token) only where that was measured to pay off: launches
+  that are not decode-shaped, `intermediate_hidden` of 4096 and more (the shared
+  expert's L1 GEMMs hide the pulls), and at most 6144 token copies per rank.
+  `DG_NVFP4_MOE_SHRINK_PULLS` overrides this.
+
+`intermediate_hidden` above 4096 (for example 5120) has more
+than 64 L1 N blocks. The L2 readiness mask then takes several 64-bit words per
+ring block (`L2KBlockDependency` with `kAllowMultiWordMask`). Both SM100 NVFP4
+kernels (`nvfp4_mega_moe` and `fp4_fp4_mega_moe`) opt in; the other MegaMoE
+kernels keep the 64-block limit.
+
+For tuning, `--trace-output DIR` in the test writes a per-task timeline of one
+launch per token count (globaltimer stamps of each warp role, compiled out
+unless the harness sets `DG_NVFP4_MOE_TRACE_PTR`). The field layout is listed in
+the test.
 
 The test harness supports `--shared-dtype bf16`, `--routing-scale`, and
 multi-node launches using the repository's `init_dist` convention: `WORLD_SIZE`

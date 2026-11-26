@@ -20,6 +20,11 @@
 
 namespace deep_gemm {
 
+// Largest routed task group (M blocks of one expert claimed N-major, so that their tasks share weight tiles in L2);
+// the ring capacity is sized for it
+static constexpr int kNumNVFP4MaxTaskGroupMBlocks = 8;
+static constexpr int kNumNVFP4DefaultTaskGroupMBlocks = 4;
+
 struct NVFP4MegaMoEConfig {
     // Block tiling
     int block_m, block_n, block_k;
@@ -36,8 +41,8 @@ struct NVFP4MegaMoEConfig {
     // Swizzle modes for TMA descriptors
     int swizzle_acts_mode, swizzle_weights_mode;
 
-    // Pipeline stages and shared memory
-    int num_stages, smem_size;
+    // Pipeline stages and shared memory: single-tile stages, and two-tile stages (two routed BLOCK_K tiles per stage)
+    int num_stages, num_two_tile_stages, smem_size;
 
     // Thread layout
     int num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads;
@@ -48,6 +53,10 @@ struct NVFP4MegaMoEConfig {
     // Launch variants: compact dispatch count exchange, batched scale-factor pulls, decode-shaped weight loads and claims
     bool compact_dispatch, batched_sf_pulls, decode_shaped;
 
+    // Routed task group size, and wide routed TMA boxes (two-tile stages as one box of 128-byte rows per operand)
+    int num_task_group_m_blocks;
+    bool wide_routed_box;
+
     friend std::ostream& operator << (std::ostream& os, const NVFP4MegaMoEConfig& config) {
         os << "NVFP4MegaMoEConfig("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
@@ -57,14 +66,17 @@ struct NVFP4MegaMoEConfig {
            << ", num_ring_tokens=" << config.num_ring_tokens
            << ", num_sf_ring_tokens=" << config.num_sf_ring_tokens
            << ", swizzle_acts_mode=" << config.swizzle_acts_mode << ", swizzle_weights_mode=" << config.swizzle_weights_mode
-           << ", num_stages=" << config.num_stages << ", smem_size=" << config.smem_size
+           << ", num_stages=" << config.num_stages << ", num_two_tile_stages=" << config.num_two_tile_stages
+           << ", smem_size=" << config.smem_size
            << ", num_dispatch_threads=" << config.num_dispatch_threads
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
            << ", num_bytes_per_pull=" << config.num_bytes_per_pull
            << ", compact_dispatch=" << config.compact_dispatch
            << ", batched_sf_pulls=" << config.batched_sf_pulls
-           << ", decode_shaped=" << config.decode_shaped << ")";
+           << ", decode_shaped=" << config.decode_shaped
+           << ", num_task_group_m_blocks=" << config.num_task_group_m_blocks
+           << ", wide_routed_box=" << config.wide_routed_box << ")";
         return os;
     }
 };
@@ -157,7 +169,12 @@ static std::tuple<bool, bool, bool> get_launch_variants_for_nvfp4_mega_moe(
     return {compact_dispatch, batched_sf_pulls, decode_shaped};
 }
 
-static std::pair<int, int> get_pipeline_config_for_nvfp4_mega_moe(
+struct NVFP4PipelineConfig {
+    int num_stages, num_two_tile_stages, smem_size;
+    bool two_tile_stages;
+};
+
+static NVFP4PipelineConfig get_pipeline_config_for_nvfp4_mega_moe(
     const int& smem_capacity,
     const int& num_experts, const int& hidden,
     const int& block_m, const int& block_n, const int& block_k,
@@ -219,10 +236,33 @@ static std::pair<int, int> get_pipeline_config_for_nvfp4_mega_moe(
         smem_task_info + smem_tmem_ptr;
 
     // Select maximum number of stages
-    const int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
+    // NOTES: the kernel's shared storage has 1024-byte aligned members, so its size rounds up to 1024 bytes
+    const auto get_smem_size = [&](const int& num_stages_bytes) { return align(smem_fixed + num_stages_bytes, kSmemAlignment); };
+    int num_stages = (smem_capacity - smem_fixed) / smem_size_per_stage;
+    while (num_stages > 2 and get_smem_size(num_stages * smem_size_per_stage) > smem_capacity)
+        -- num_stages;
     DG_HOST_ASSERT(num_stages >= 2);
 
-    return {num_stages, smem_fixed + num_stages * smem_size_per_stage};
+    // Two-tile stages carry two routed BLOCK_K tiles (twice the scale factors) in the same A/B storage. Mirror the
+    // kernel's choice (`kNumRoutedTilesPerStage`): enough stages, and the final combine keeps its chunking in the
+    // shared memory that precedes the amax reduction storage (2 load chunk slots per epilogue warp)
+    const int smem_two_tile_size_per_stage = smem_size_per_stage + smem_sfa_per_stage + smem_sfb_per_stage;
+    int num_two_tile_stages = (smem_capacity - smem_fixed) / smem_two_tile_size_per_stage;
+    while (num_two_tile_stages > 0 and get_smem_size(num_two_tile_stages * smem_two_tile_size_per_stage) > smem_capacity)
+        -- num_two_tile_stages;
+    const int smem_before_amax = smem_dispatch_size + smem_cd;
+    const int reusable_single = smem_before_amax + num_stages * (smem_size_per_stage - smem_stage_barriers);
+    const int reusable_two = smem_before_amax + num_two_tile_stages * (smem_two_tile_size_per_stage - smem_stage_barriers);
+    const int num_combine_slot_bytes = 2 * num_epilogue_warps * hidden * static_cast<int>(sizeof(nv_bfloat16));
+    const bool combine_fits_registers = hidden <= 32 * 128;
+    const int num_single_chunks = num_combine_slot_bytes <= reusable_single and combine_fits_registers ? 1 : 2;
+    const int num_two_chunks = num_combine_slot_bytes <= reusable_two and combine_fits_registers ? 1 : 2;
+    const bool two_tile_stages = num_two_tile_stages >= 4 and num_single_chunks == num_two_chunks and
+        num_combine_slot_bytes / num_two_chunks <= reusable_two;
+    const int smem_size = get_smem_size(two_tile_stages ? num_two_tile_stages * smem_two_tile_size_per_stage
+                                                        : num_stages * smem_size_per_stage);
+    DG_HOST_ASSERT(smem_size <= smem_capacity);
+    return {num_stages, num_two_tile_stages, smem_size, two_tile_stages};
 }
 
 static NVFP4MegaMoEConfig get_nvfp4_mega_moe_config(
@@ -259,18 +299,53 @@ static NVFP4MegaMoEConfig get_nvfp4_mega_moe_config(
         num_bytes_per_pull /= 2;
     }
 
-    // Pipeline
-    const auto [num_stages, smem_size] = get_pipeline_config_for_nvfp4_mega_moe(
-        SM100ArchSpec::smem_capacity,
-        num_experts, hidden,
-        block_m, block_n, block_k, num_bytes_per_pull, store_block_m,
-        sf_block_m, sf_block_n, gran_k,
-        num_dispatch_threads / 32, num_epilogue_threads / 32,
-        shared_bf16);
-
     // Launch variants
     const auto [compact_dispatch, batched_sf_pulls, decode_shaped] = get_launch_variants_for_nvfp4_mega_moe(
         num_ranks, num_experts, num_tokens, num_topk, intermediate_hidden, block_m);
+
+    // Pipeline: smaller dispatch pull buffers when they free enough shared memory for one more two-tile stage, which
+    // shortens the latency-bound routed mainloop, while each token pull takes more round trips. Measured on GB300, this
+    // pays off when the long L1 GEMMs of the shared expert hide the pulls (`intermediate_hidden` of 4096 and more) and
+    // there are few pulls per rank (up to 6144 token copies); with more, or decode-shaped launches whose pulls are on
+    // the critical path, the pulls cost more than the stage gains
+    const auto get_pipeline = [&](const int& pull_bytes) {
+        return get_pipeline_config_for_nvfp4_mega_moe(
+            SM100ArchSpec::smem_capacity,
+            num_experts, hidden,
+            block_m, block_n, block_k, pull_bytes, store_block_m,
+            sf_block_m, sf_block_n, gran_k,
+            num_dispatch_threads / 32, num_epilogue_threads / 32,
+            shared_bf16);
+    };
+    auto pipeline = get_pipeline(num_bytes_per_pull);
+    bool shrink_pulls = not decode_shaped and intermediate_hidden >= 4096 and num_tokens * num_topk <= 6144;
+    const auto override_shrink_pulls = deep_jit::get_env<int>("DG_NVFP4_MOE_SHRINK_PULLS", -1);
+    if (override_shrink_pulls >= 0)
+        shrink_pulls = override_shrink_pulls != 0;
+    for (int pull_bytes = num_bytes_per_pull / 2; shrink_pulls and pipeline.two_tile_stages and pull_bytes >= 512; pull_bytes /= 2) {
+        if ((hidden / 2) % pull_bytes != 0 or pull_bytes % 16 != 0)
+            break;
+        const auto candidate = get_pipeline(pull_bytes);
+        if (candidate.two_tile_stages and candidate.num_two_tile_stages > pipeline.num_two_tile_stages)
+            pipeline = candidate, num_bytes_per_pull = pull_bytes;
+    }
+    const auto [num_stages, num_two_tile_stages, smem_size, two_tile_stages] = pipeline;
+
+    // Wide routed boxes need two-tile stages of two 128-K tiles
+    bool wide_routed_box = two_tile_stages and block_k == 128;
+    const auto override_wide = deep_jit::get_env<int>("DG_NVFP4_MOE_WIDE_ROUTED_BOX", -1);
+    if (override_wide >= 0) {
+        DG_HOST_ASSERT(override_wide == 0 or wide_routed_box);
+        wide_routed_box = override_wide != 0;
+    }
+
+    // Task groups: with several M blocks per expert, the blocks of a group run together and share weight tiles in L2
+    int num_task_group_m_blocks = kNumNVFP4DefaultTaskGroupMBlocks;
+    const auto override_task_group = deep_jit::get_env<int>("DG_NVFP4_MOE_TASK_GROUP", -1);
+    if (override_task_group > 0) {
+        DG_HOST_ASSERT(override_task_group <= kNumNVFP4MaxTaskGroupMBlocks);
+        num_task_group_m_blocks = override_task_group;
+    }
 
     const auto config = NVFP4MegaMoEConfig {
         block_m, block_n, block_k,
@@ -278,10 +353,11 @@ static NVFP4MegaMoEConfig get_nvfp4_mega_moe_config(
         sf_block_m, sf_block_n,
         num_ring_tokens, num_sf_ring_tokens,
         swizzle_acts_mode, swizzle_weights_mode,
-        num_stages, smem_size,
+        num_stages, two_tile_stages ? num_two_tile_stages : 0, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
         num_bytes_per_pull,
-        compact_dispatch, batched_sf_pulls, decode_shaped
+        compact_dispatch, batched_sf_pulls, decode_shaped,
+        num_task_group_m_blocks, wide_routed_box
     };
 
     // Print configs for the first time

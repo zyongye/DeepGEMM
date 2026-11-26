@@ -48,6 +48,11 @@ template <
     bool kCompactDispatch,
     bool kBatchedSFPulls,
     bool kDecodeShaped,
+    uint32_t kNumTaskGroupMBlocks,
+    bool kWideRoutedBox,
+    uint32_t kNumTwoTileStagesOverride,
+    uint32_t kNumSmemBytes,
+    bool kTrace,
     bool kSharedBF16 = cute::is_same_v<shared_dtype_t, cutlass::bfloat16_t>,
     bool kHasShared = (kNumSharedExperts > 0),
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
@@ -74,6 +79,7 @@ sm100_nvfp4_mega_moe_impl(
     const float* l2_alpha,
     const float l2_activation_scale,
     const uint32_t num_tokens,
+    uint32_t* trace_buffer,
     const __grid_constant__ layout::SymBuffer<kNumRanks> sym_buffer,
     const __grid_constant__ cute::TmaDescriptor tensor_map_l1_acts,
     const __grid_constant__ cute::TmaDescriptor tensor_map_l1_acts_sf,
@@ -111,6 +117,10 @@ sm100_nvfp4_mega_moe_impl(
     //   - `kBatchedSFPulls`: each token's scale factors are pulled in one remote round trip
     //   - `kDecodeShaped`: each local expert receives about one M block, so routed weight tiles are read once per launch
     //     (evict-first loads), and small tiles claim all L1 tasks before L2 tasks
+    //   - `kNumTaskGroupMBlocks`: routed tasks are claimed N-major within groups of an expert's M blocks, so the tasks in
+    //     flight share weight tiles in L2 and each tile is read from memory once per group
+    //   - `kWideRoutedBox`: a two-tile routed stage is loaded as one box of 128-byte rows (128B swizzle) per operand, and
+    //     a block loads only the valid token rows (via partial maps) and 128-token scale-factor atoms its MMAs read
 
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
@@ -152,7 +162,10 @@ sm100_nvfp4_mega_moe_impl(
     );
     const auto workspace = buffer.workspace;
 
-    using L2KBlockDependency = mega_moe::inference::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
+    // NOTES: `intermediate_hidden` above 4096 (e.g. 5120) has more than 64 L1 N blocks, i.e. several mask words per ring block
+    using L2KBlockDependency = mega_moe::inference::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, true>;
+    DG_STATIC_ASSERT(kNumRingBlocks * L2KBlockDependency::kNumMaskWords <= layout::inference::MegaMoESignals::kNumMaxRingBlocks,
+                     "Too many ring blocks for the L2 readiness masks");
 
     // SF and its buffer configs
     constexpr uint32_t kGranK = 16;
@@ -239,7 +252,9 @@ sm100_nvfp4_mega_moe_impl(
         sizeof(shared_b_dtype_t) * LOAD_BLOCK_N * SHARED_BLOCK_K + 4 * (SF_BLOCK_M + SF_BLOCK_N) * (BLOCK_K / 64) + 16;
     constexpr uint32_t kTwoTileStageBytes = sizeof(a_dtype_t) * LOAD_BLOCK_M * SHARED_BLOCK_K +
         sizeof(shared_b_dtype_t) * LOAD_BLOCK_N * SHARED_BLOCK_K + 4 * (SF_BLOCK_M + SF_BLOCK_N) * (BLOCK_K * 2 / 64) + 16;
-    constexpr uint32_t kNumTwoTileStages = cute::max((kNumStages * kSingleTileStageBytes - 1024) / kTwoTileStageBytes, 1u);
+    // The host may size shared memory for more two-tile stages than fit the single-tile budget
+    constexpr uint32_t kNumTwoTileStages = kNumTwoTileStagesOverride > 0 ? kNumTwoTileStagesOverride :
+        cute::max((kNumStages * kSingleTileStageBytes - 1024) / kTwoTileStageBytes, 1u);
     struct SingleTileSharedStorage {
         DG_NVFP4_MEGA_MOE_SHARED_STORAGE_FIELDS(kNumStages, BLOCK_K)
     };
@@ -268,7 +283,9 @@ sm100_nvfp4_mega_moe_impl(
     constexpr uint32_t ROUTED_STAGE_K = BLOCK_K * kNumRoutedTilesPerStage;
     constexpr uint32_t kNumPipelineStages = kNumRoutedTilesPerStage == 1 ? kNumStages : kNumTwoTileStages;
     using SharedStorage = cute::conditional_t<kNumRoutedTilesPerStage == 1, SingleTileSharedStorage, TwoTileSharedStorage>;
-    DG_STATIC_ASSERT(sizeof(SharedStorage) <= sizeof(SingleTileSharedStorage), "Shared memory exceeds the host budget");
+    DG_STATIC_ASSERT(kNumTwoTileStagesOverride > 0 or sizeof(SharedStorage) <= sizeof(SingleTileSharedStorage),
+                     "Shared memory exceeds the host budget");
+    DG_STATIC_ASSERT(sizeof(SharedStorage) <= kNumSmemBytes, "Shared memory exceeds the launch size");
     DG_STATIC_ASSERT(kNumPipelineStages >= 2, "Too few pipeline stages");
     constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, amax_reduction);
     SharedStorage &shared_storage = *reinterpret_cast<SharedStorage*>(smem_buffer);
@@ -277,6 +294,19 @@ sm100_nvfp4_mega_moe_impl(
     constexpr uint32_t kRoutedABytes = LOAD_BLOCK_M * BLOCK_K / 2, kRoutedBBytes = LOAD_BLOCK_N * BLOCK_K / 2;
     constexpr uint32_t kRoutedSFABytes = SF_BLOCK_M * (BLOCK_K / 64) * 4, kRoutedSFBBytes = SF_BLOCK_N * (BLOCK_K / 64) * 4;
     constexpr uint32_t kSharedSFABytes = SF_BLOCK_M * (BLOCK_K / 128) * 4, kSharedSFBBytes = BLOCK_N * (BLOCK_K / 128) * 4;
+
+    // Wide routed boxes: the two BLOCK_K tiles of a stage are one TMA box of 128-byte rows per operand (128B swizzle)
+    // instead of two boxes of 64-byte rows. Partial blocks use `partial_act_maps` to load only their valid rows, and
+    // token scale factors are loaded in atoms of 128 tokens (all K groups of the stage, `[atom][group][token]` in
+    // shared memory), each atom loaded by one CTA and multicast to both
+    DG_STATIC_ASSERT(not kWideRoutedBox or (kNumRoutedTilesPerStage == 2 and BLOCK_K == 128), "Wide routed boxes need two-tile stages");
+    constexpr uint32_t ROUTED_BOX_K = kWideRoutedBox ? ROUTED_STAGE_K : BLOCK_K;
+    constexpr uint32_t kNumRoutedBoxesPerStage = ROUTED_STAGE_K / ROUTED_BOX_K;
+    constexpr uint32_t kRoutedABoxBytes = LOAD_BLOCK_M * ROUTED_BOX_K / 2, kRoutedBBoxBytes = LOAD_BLOCK_N * ROUTED_BOX_K / 2;
+    constexpr uint32_t kSFAtomTokens = layout::inference::kNumNVFP4SFAtomTokens;
+    constexpr uint32_t kNumSFGroupsPerStage = ROUTED_STAGE_K / 64;
+    constexpr uint32_t kSFAtomBytes = kSFAtomTokens * kNumSFGroupsPerStage * sizeof(uint32_t);
+    DG_STATIC_ASSERT(SF_BLOCK_M % kSFAtomTokens == 0, "Invalid SF block");
 
     // Send buffers
     constexpr auto pull_layout = layout::inference::Data(kNumBytesPerPull);
@@ -347,6 +377,33 @@ sm100_nvfp4_mega_moe_impl(
     }
     cute::cluster_sync();
 
+    // Optional per-task timeline for tuning (`kTrace`, compiled out by default). Per SM: `kNumTraceGlobalWords` kernel
+    // phase timestamps, then `kNumTraceTasks` records of `kNumTraceTaskWords` words, one per task in claim order (every
+    // warp role of a CTA sees the same task sequence). Timestamps are the low 32 bits of `%globaltimer` (ns). Field
+    // meanings are listed with `--trace-output` in `tests/test_nvfp4_mega_moe.py`
+    constexpr uint32_t kNumTraceGlobalWords = 32, kNumTraceTasks = 512, kNumTraceTaskWords = 16;
+    uint32_t* const sm_trace = kTrace ? trace_buffer + sm_idx * (kNumTraceGlobalWords + kNumTraceTasks * kNumTraceTaskWords) : nullptr;
+    const auto trace_now = []() -> uint32_t {
+        uint64_t t = 0;
+        if constexpr (kTrace)
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        return static_cast<uint32_t>(t);
+    };
+    const auto trace_task = [&](const uint32_t& task_iter, const uint32_t& field, const uint32_t& value) {
+        if constexpr (kTrace) {
+            if (task_iter < kNumTraceTasks)
+                sm_trace[kNumTraceGlobalWords + task_iter * kNumTraceTaskWords + field] = value;
+        }
+    };
+    const auto trace_global = [&](const uint32_t& field, const uint32_t& value) {
+        if constexpr (kTrace)
+            sm_trace[field] = value;
+    };
+    if (kTrace and thread_idx == 0) {
+        trace_global(0, trace_now());
+        trace_global(13, static_cast<uint32_t>(clock()));
+    }
+
     // Wait for primary kernel completion
     cudaGridDependencySynchronize();
 
@@ -359,7 +416,8 @@ sm100_nvfp4_mega_moe_impl(
         kNumSMs, kNumRanks,
         kNumRingBlocks, 1,
         kNumSharedExperts,
-        kDecodeShaped>(
+        kDecodeShaped,
+        kNumTaskGroupMBlocks>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -467,12 +525,16 @@ sm100_nvfp4_mega_moe_impl(
                 expert_idx % kNumExpertsPerRank, sym_buffer.rank_idx, dst_slot_idx);
             ptx::st_relaxed_sys(sym_buffer.map(dst_ptr, dst_rank_idx), token_topk_idx + 1);
         });
+        if (kTrace and thread_idx == 0)
+            trace_global(1, trace_now());
 
         // Wait for every source rank's token count
         scheduler.fetch_expert_recv_count();
 
         // Ensure all dispatch warps have read the counts before cleanup
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        if (kTrace and thread_idx == 0)
+            trace_global(2, trace_now());
 
         // Pull token data and SF from the remote ranks into the local ring buffer
         uint32_t pull_mbarrier_phase = 0;
@@ -692,6 +754,9 @@ sm100_nvfp4_mega_moe_impl(
             __syncwarp();
         }
 
+        if (kTrace and lane_idx == 0)
+            trace_global(3 + warp_idx, trace_now());
+
         // Clean workspace for the next usage, and also do cumulative stats
         // NOTES: it is overlapped with combine reduction epilogue
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
@@ -740,7 +805,9 @@ sm100_nvfp4_mega_moe_impl(
                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
                     *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                     *workspace.get_l1_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
-                    *workspace.get_l2_full_mask_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                    #pragma unroll
+                    for (uint32_t w = 0; w < L2KBlockDependency::kNumMaskWords; ++ w)
+                        L2KBlockDependency::get_mask_ptr(workspace, (expert_pool_block_offset + j) % kNumRingBlocks)[w] = 0;
                     *workspace.get_l2_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                 }
                 __syncwarp();
@@ -778,7 +845,9 @@ sm100_nvfp4_mega_moe_impl(
 
         // GEMM TMA load warp for tokens with SFA
         task_info_t task_info;
+        uint32_t trace_iter = 0;
         while (scheduler.get_next_task(task_info)) {
+            const uint32_t trace_recv_time = trace_now();
             // Partial blocks only load their valid (UMMA-aligned) rows
             const auto num_tma_rows = task_info.get_umma_aligned_valid_m() / 2;
             auto tensor_map_a_ptr = task_info.block_phase == mega_moe::inference::BlockPhase::Linear1 ? &tensor_map_l1_acts :
@@ -813,8 +882,9 @@ sm100_nvfp4_mega_moe_impl(
                 while (ptx::ld_acq(ptr) != num_expected_blocks);
                 ptx::fence_async_global();
             }
+            const uint32_t trace_dep_time = trace_now();
 
-            L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx), pool_block_idx / kNumRingBlocks);
+            L2KBlockDependency l2_k_block_dependency(L2KBlockDependency::get_mask_ptr(workspace, ring_block_idx), pool_block_idx / kNumRingBlocks);
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 if (task_info.block_phase == mega_moe::inference::BlockPhase::Linear2) {
                     #pragma unroll
@@ -843,6 +913,20 @@ sm100_nvfp4_mega_moe_impl(
                         if constexpr (not kSharedBF16)
                             tma::copy<SF_BLOCK_M, BLOCK_K / 128, 0>(
                                 tensor_map_sfa_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfa[stage_idx], sfa_m_idx, sfa_k_idx, 2);
+                    } else if constexpr (kWideRoutedBox) {
+                        const uint32_t num_umma_rows = num_tma_rows * 2;
+                        tma::copy<ROUTED_BOX_K, LOAD_BLOCK_M, ROUTED_BOX_K / 2, routed_a_dtype_t>(
+                            tensor_map_a_ptr, &shared_storage.full_barriers[stage_idx],
+                            reinterpret_cast<routed_a_dtype_t*>(shared_storage.smem_a[stage_idx]),
+                            k_idx, m_idx, 2);
+                        const uint32_t num_sf_atoms = math::ceil_div(num_umma_rows, kSFAtomTokens);
+                        for (uint32_t a = is_leader_cta ? 0 : 1; a < num_sf_atoms; a += 2) {
+                            cute::SM100_TMA_2SM_LOAD_MULTICAST_2D::copy(
+                                tensor_map_sfa_ptr, reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]), 0b11,
+                                static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL),
+                                shared_storage.smem_sfa[stage_idx] + a * kSFAtomTokens * kNumSFGroupsPerStage,
+                                sfa_m_idx + a * kSFAtomTokens, sfa_k_idx);
+                        }
                     } else {
                         // Consecutive BLOCK_K tiles of the stage, each with its scale factors
                         #pragma unroll
@@ -858,8 +942,11 @@ sm100_nvfp4_mega_moe_impl(
                         }
                     }
                     if (is_leader_cta) {
+                        const uint32_t num_umma_rows = num_tma_rows * 2;
                         const uint32_t bytes = task_info.is_shared() ?
                             2 * (num_tma_rows * SHARED_BLOCK_K * static_cast<uint32_t>(sizeof(a_dtype_t)) + (kSharedBF16 ? 0u : kSharedSFABytes)) :
+                            kWideRoutedBox ?
+                                2 * (num_tma_rows * (ROUTED_BOX_K / 2) + math::ceil_div(num_umma_rows, kSFAtomTokens) * kSFAtomBytes) :
                             2 * kNumRoutedTilesPerStage * (num_tma_rows * BLOCK_K / 2 + kRoutedSFABytes);
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(bytes);
                     } else {
@@ -868,7 +955,17 @@ sm100_nvfp4_mega_moe_impl(
                 }
                 __syncwarp();
             }
+            if (kTrace and lane_idx == 0) {
+                trace_task(trace_iter, 0, task_info.pool_block_idx | (static_cast<uint32_t>(task_info.block_phase) << 28));
+                trace_task(trace_iter, 1, task_info.n_cluster_idx | (task_info.valid_m << 8) | (task_info.local_expert_idx << 20));
+                trace_task(trace_iter, 2, trace_recv_time);
+                trace_task(trace_iter, 3, trace_dep_time);
+                trace_task(trace_iter, 6, trace_now());
+            }
+            ++ trace_iter;
         }
+        if (kTrace and lane_idx == 0)
+            trace_global(12, trace_iter);
     } else if (warp_idx == kNumDispatchWarps + 1) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -922,15 +1019,15 @@ sm100_nvfp4_mega_moe_impl(
                         }
                     } else {
                         #pragma unroll
-                        for (uint32_t r = 0; r < kNumRoutedTilesPerStage; ++ r) {
-                            tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, weight_dtype_t, false, kWeightCacheHint>(
+                        for (uint32_t r = 0; r < kNumRoutedBoxesPerStage; ++ r) {
+                            tma::copy<ROUTED_BOX_K, LOAD_BLOCK_N, ROUTED_BOX_K / 2, weight_dtype_t, false, kWeightCacheHint>(
                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx],
-                                reinterpret_cast<weight_dtype_t*>(reinterpret_cast<uint8_t*>(shared_storage.smem_b[stage_idx]) + r * kRoutedBBytes),
-                                k_idx + r * BLOCK_K, n_idx, 2);
-                            tma::copy<BLOCK_N, BLOCK_K / 64, 0, uint32_t, false, kWeightCacheHint>(
+                                reinterpret_cast<weight_dtype_t*>(reinterpret_cast<uint8_t*>(shared_storage.smem_b[stage_idx]) + r * kRoutedBBoxBytes),
+                                k_idx + r * ROUTED_BOX_K, n_idx, 2);
+                            tma::copy<BLOCK_N, ROUTED_BOX_K / 64, 0, uint32_t, false, kWeightCacheHint>(
                                 tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx],
-                                shared_storage.smem_sfb[stage_idx] + r * SF_BLOCK_N * (BLOCK_K / 64),
-                                sfb_n_idx, sfb_k_idx + r * (BLOCK_K / 64), 2);
+                                shared_storage.smem_sfb[stage_idx] + r * SF_BLOCK_N * (ROUTED_BOX_K / 64),
+                                sfb_n_idx, sfb_k_idx + r * (ROUTED_BOX_K / 64), 2);
                         }
                         if (is_leader_cta) {
                             shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
@@ -969,8 +1066,8 @@ sm100_nvfp4_mega_moe_impl(
             DG_STATIC_ASSERT(kNumPipelineStages <= 32, "Too many stages");
             auto a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, UMMA_BLOCK_K, kSwizzleAMode>(shared_storage.smem_a[0], 0, 0);
             auto b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, UMMA_BLOCK_K, kSwizzleBMode>(reinterpret_cast<shared_b_dtype_t*>(shared_storage.smem_b[0]), 0, 0);
-            auto routed_a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, BLOCK_K, BLOCK_K / 2>(reinterpret_cast<routed_a_dtype_t*>(shared_storage.smem_a[0]), 0, 0);
-            auto routed_b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, BLOCK_K, BLOCK_K / 2>(reinterpret_cast<weight_dtype_t*>(shared_storage.smem_b[0]), 0, 0);
+            auto routed_a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, ROUTED_BOX_K, ROUTED_BOX_K / 2>(reinterpret_cast<routed_a_dtype_t*>(shared_storage.smem_a[0]), 0, 0);
+            auto routed_b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, ROUTED_BOX_K, ROUTED_BOX_K / 2>(reinterpret_cast<weight_dtype_t*>(shared_storage.smem_b[0]), 0, 0);
             const uint32_t routed_a_desc_lo = routed_a_desc.lo;
             const uint32_t routed_b_desc_lo = routed_b_desc.lo;
             const uint32_t a_desc_lo = a_desc.lo;
@@ -999,6 +1096,8 @@ sm100_nvfp4_mega_moe_impl(
                 const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
                 shared_storage.tmem_empty_barriers[accum_stage_idx].wait(accum_phase ^ 1);
                 ptx::tcgen05_after_thread_sync();
+                if (kTrace and lane_idx == 0)
+                    trace_task(current_iter_idx - 1, 8, trace_now());
 
                 // Empty barrier arrival
                 auto empty_barrier_arrive = [&](const bool& do_tmem_full_arrive) {
@@ -1020,6 +1119,8 @@ sm100_nvfp4_mega_moe_impl(
                     // Wait TMA load completion
                     shared_storage.full_barriers[stage_idx].wait(phase);
                     ptx::tcgen05_after_thread_sync();
+                    if (kTrace and k_block_idx == 0 and lane_idx == 0)
+                        trace_task(current_iter_idx - 1, 15, trace_now());
 
                     const uint32_t a_desc_base_lo = a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
                     const uint32_t b_desc_base_lo = b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16;
@@ -1027,7 +1128,7 @@ sm100_nvfp4_mega_moe_impl(
                         if (not task_info.is_shared()) {
                             // Each NVFP4 instruction consumes K=64 and four E4M3 scales.
                             // The stage holds `kNumRoutedTilesPerStage` consecutive BLOCK_K tiles (A, B and scale factors).
-                            constexpr uint32_t kNumKPerTile = BLOCK_K / 64;
+                            constexpr uint32_t kNumKPerTile = ROUTED_BOX_K / 64;
                             #pragma unroll
                             for (uint32_t k = 0; k < ROUTED_STAGE_K / 64; ++ k) {
                                 using cute_utccp_t = cute::SM100_UTCCP_4x32dp128bit_2cta;
@@ -1036,8 +1137,16 @@ sm100_nvfp4_mega_moe_impl(
                                     for (uint32_t j = 0; j < kNumSFSubblocks; ++ j) {
                                         #pragma unroll
                                         for (uint32_t i = 0; i < SF_BLOCK_M / 128; ++ i) {
-                                            mma::sm100::replace_smem_desc_addr(sf_desc,
-                                                shared_storage.smem_sfa[stage_idx] + (k + j) * SF_BLOCK_M + i * 128);
+                                            if constexpr (kWideRoutedBox) {
+                                                // Only the atoms of the valid tokens are loaded
+                                                if (i * kSFAtomTokens >= task_info.get_umma_aligned_valid_m())
+                                                    break;
+                                                mma::sm100::replace_smem_desc_addr(sf_desc,
+                                                    shared_storage.smem_sfa[stage_idx] + i * kSFAtomTokens * kNumSFGroupsPerStage + (k + j) * kSFAtomTokens);
+                                            } else {
+                                                mma::sm100::replace_smem_desc_addr(sf_desc,
+                                                    shared_storage.smem_sfa[stage_idx] + (k + j) * SF_BLOCK_M + i * 128);
+                                            }
                                             cute_utccp_t::copy(sf_desc, kTmemStartColOfSFA + j * (SF_BLOCK_M / 32) + i * 4);
                                         }
                                         mma::sm100::replace_smem_desc_addr(sf_desc,
@@ -1046,9 +1155,9 @@ sm100_nvfp4_mega_moe_impl(
                                     }
                                 }
                                 routed_a_desc.lo = routed_a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16 +
-                                    (k / kNumKPerTile) * (kRoutedABytes / 16) + (k % kNumKPerTile) * 2;
+                                    (k / kNumKPerTile) * (kRoutedABoxBytes / 16) + (k % kNumKPerTile) * 2;
                                 routed_b_desc.lo = routed_b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16 +
-                                    (k / kNumKPerTile) * (kRoutedBBytes / 16) + (k % kNumKPerTile) * 2;
+                                    (k / kNumKPerTile) * (kRoutedBBoxBytes / 16) + (k % kNumKPerTile) * 2;
                                 ptx::SM100_MMA_NVF4_2x1SM_SS::fma(
                                     routed_b_desc, routed_a_desc, accum_stage_idx * UMMA_N,
                                     k_block_idx > 0 or k > 0,
@@ -1114,7 +1223,11 @@ sm100_nvfp4_mega_moe_impl(
                     // No explicit `tcgen05.fence::before_thread_sync` is needed, as this is implicitly performed by `tcgen05.commit`
                     empty_barrier_arrive(k_block_idx == num_k_blocks - 1);
                 }
+                if (kTrace and lane_idx == 0)
+                    trace_task(current_iter_idx - 1, 10, trace_now());
             }
+            if (kTrace and lane_idx == 0)
+                trace_global(11, current_iter_idx);
 
             // To safely deconstruct barriers, we need another round of waits
             if (current_iter_idx > 0) {
@@ -1179,6 +1292,10 @@ sm100_nvfp4_mega_moe_impl(
             const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
             shared_storage.tmem_full_barriers[accum_stage_idx].wait(accum_phase);
             ptx::tcgen05_after_thread_sync();
+            const uint32_t trace_iter = current_iter_idx - 1;
+            const bool is_trace_thread = kTrace and epilogue_warp_idx == 0 and lane_idx == 0;
+            if (is_trace_thread)
+                trace_task(trace_iter, 11, trace_now());
 
             // Now we can release the task
             scheduler.release_task_info();
@@ -1274,6 +1391,8 @@ sm100_nvfp4_mega_moe_impl(
                 }
                 ptx::tcgen05_before_thread_sync();
                 shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
+                if (is_trace_thread)
+                    trace_task(trace_iter, 12, trace_now());
 
                 if (not task_info.is_shared()) {
                     // Wait L2 block empty
@@ -1495,7 +1614,7 @@ sm100_nvfp4_mega_moe_impl(
                         ptx::red_add_rel(
                             workspace.get_shared_l2_full_count_ptr(pool_block_idx), 1u);
                     } else {
-                        L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
+                        L2KBlockDependency::arrive(L2KBlockDependency::get_mask_ptr(workspace, ring_block_idx), n_block_idx);
 
                         // Increment L1 empty count for this physical slot (one per N block)
                         ptx::red_add(
@@ -1503,6 +1622,8 @@ sm100_nvfp4_mega_moe_impl(
                     }
                 }
                 __syncwarp();
+                if (is_trace_thread)
+                    trace_task(trace_iter, 13, trace_now());
             } else {
                 // Increment L2 empty count for this physical slot (one per N block)
                 if (not task_info.is_shared()) {
@@ -1622,8 +1743,12 @@ sm100_nvfp4_mega_moe_impl(
 
                 // Ensure the next epilogue safe to use shared memory
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+                if (is_trace_thread)
+                    trace_task(trace_iter, 13, trace_now());
             }
         }
+        if (kTrace and epilogue_warp_idx == 0 and lane_idx == 0)
+            trace_global(8, trace_now());
 
         // Deallocate tensor memory
         // NOTES: must be called by the same logical warp ID on both CTAs
@@ -1671,6 +1796,9 @@ sm100_nvfp4_mega_moe_impl(
             workspace, sm_idx, epilogue_thread_idx,
             [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
         );
+
+        if (kTrace and epilogue_warp_idx == 0 and lane_idx == 0)
+            trace_global(9, trace_now());
 
         // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
         if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
@@ -1770,6 +1898,10 @@ sm100_nvfp4_mega_moe_impl(
                     y, static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk_byte_offset) + j * 32 + lane_idx;
                 ptx::st_evict_first(dst, casted);
             }
+        }
+        if (kTrace and epilogue_warp_idx == 0 and lane_idx == 0) {
+            trace_global(10, trace_now());
+            trace_global(14, static_cast<uint32_t>(clock()));
         }
     }
 #else

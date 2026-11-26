@@ -306,6 +306,26 @@ def run(local_rank, local_world, args):
         if args.benchmark:
             row.update(measure(fn, not args.warm_cache, args.repeats))
             row['tflops'] = 6 * m * args.hidden * args.intermediate_hidden * (args.topk + args.shared_experts) / (row['median_us'] * 1e6)
+        if args.trace_output and nv:
+            # Per-task timeline of the last of several back-to-back launches, see the kernel's `kTrace`. Per SM (uint32,
+            # `%globaltimer` low bits in ns): 32 global words (0 start, 1 source indices written, 2 pull start, 3-6 pulls done
+            # per dispatch warp, 8 epilogue tasks done, 9 epilogue grid sync, 10 combine done, 11/12 task counts of the MMA
+            # and token load warps, 13/14 SM clock at start/end), then 512 tasks x 16 words: 0 pool block | phase << 28,
+            # 1 N cluster | valid M << 8 | expert << 20, 2 token load warp receives task, 3 token arrival or dependency
+            # satisfied, 6 last token load issued, 8 MMA warp acquires tensor memory, 15 first stage ready, 10 last MMA
+            # issued, 11 epilogue starts, 12 L1 epilogue releases tensor memory, 13 epilogue done
+            num_sms = deep_gemm.get_num_sms()
+            trace = torch.zeros(num_sms * (32 + 512 * 16), dtype=torch.int32, device='cuda')
+            os.environ['DG_NVFP4_MOE_TRACE_PTR'] = str(trace.data_ptr())
+            try:
+                for _ in range(4):
+                    fn()
+                torch.cuda.synchronize()
+            finally:
+                del os.environ['DG_NVFP4_MOE_TRACE_PTR']
+            Path(args.trace_output).mkdir(parents=True, exist_ok=True)
+            torch.save({'trace': trace.view(num_sms, -1).cpu(), 'm': m, 'rank': rank, 'world': world, 'block_m': block_m,
+                        'args': vars(args)}, Path(args.trace_output) / f'm{m}_rank{rank}.pt')
         gathered = [None] * world
         dist.all_gather_object(gathered, row)
         if rank == 0:
@@ -383,6 +403,7 @@ def parse_args():
     p.add_argument('--warm-cache', action='store_true')
     p.add_argument('--repeats', type=int, default=10)
     p.add_argument('--output')
+    p.add_argument('--trace-output', help='directory for per-task kernel timelines (NVFP4 only)')
     return p.parse_args()
 
 

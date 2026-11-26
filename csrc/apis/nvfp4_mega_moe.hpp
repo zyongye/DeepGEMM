@@ -142,14 +142,16 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
     for (const auto& block_m: layout::inference::kCandidateBlockM) {
         const auto num_pool_blocks = ceil_div(num_max_routed_tokens, block_m) + num_experts_per_rank;
         const auto num_live_pool_blocks = mega_moe::inference::get_num_max_live_pool_blocks(
-            num_pool_blocks, num_sms, hidden, intermediate_hidden);
+            num_pool_blocks, num_sms, hidden, intermediate_hidden, kNumNVFP4MaxTaskGroupMBlocks);
         num_ring_tokens = std::max(num_ring_tokens, num_live_pool_blocks * block_m);
     }
     num_ring_tokens = math::align(num_ring_tokens, layout::inference::kLCMCandidateBlockM);
 
-    // Reject unsupported capacity before the SF expansion multiplies the ring size
-    DG_HOST_ASSERT(num_ring_tokens <=
-                   layout::inference::MegaMoESignals::kNumMaxRingBlocks * layout::inference::kMinCandidateBlockM);
+    // Reject unsupported capacity before the SF expansion multiplies the ring size; `intermediate_hidden` above 4096
+    // uses several 64-bit L2 readiness mask words per ring block
+    const int num_l2_mask_words = ceil_div(ceil_div(intermediate_hidden * 2, 128), 64);
+    DG_HOST_ASSERT(num_ring_tokens / layout::inference::kMinCandidateBlockM <=
+                   static_cast<int>(layout::inference::MegaMoESignals::kNumMaxRingBlocks) / num_l2_mask_words);
 
     const bool shared_with_sf = not shared_bf16;
     // Compute num_sf_ring_tokens (max across all candidate block sizes)

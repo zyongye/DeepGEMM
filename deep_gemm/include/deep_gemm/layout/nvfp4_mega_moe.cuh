@@ -4,6 +4,9 @@
 
 namespace deep_gemm::layout::inference {
 
+// Token scale factors are loaded and copied into tensor memory in UTCCP atoms of 128 tokens
+static constexpr uint32_t kNumNVFP4SFAtomTokens = 128;
+
 // NOTES: the buffer starts with the shared `Workspace`, so that it can alias the other inference MegaMoE buffers
 struct NVFP4MegaMoEBuffer {
     Workspace workspace;

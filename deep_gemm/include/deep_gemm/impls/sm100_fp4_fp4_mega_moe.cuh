@@ -205,7 +205,10 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
     );
     const auto workspace = buffer.workspace;
 
-    using L2KBlockDependency = mega_moe::inference::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
+    // NOTES: `intermediate_hidden` above 4096 (e.g. 5120) has more than 64 L1 N blocks, i.e. several mask words per ring block
+    using L2KBlockDependency = mega_moe::inference::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K, true>;
+    DG_STATIC_ASSERT(kNumRingBlocks * L2KBlockDependency::kNumMaskWords <= layout::inference::MegaMoESignals::kNumMaxRingBlocks,
+                     "Too many ring blocks for the L2 readiness masks");
 
     // SF and its buffer configs
     constexpr uint32_t kGranK = 16;
@@ -859,7 +862,9 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
                     *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                     *workspace.get_l1_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
-                    *workspace.get_l2_full_mask_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                    #pragma unroll
+                    for (uint32_t w = 0; w < L2KBlockDependency::kNumMaskWords; ++ w)
+                        L2KBlockDependency::get_mask_ptr(workspace, (expert_pool_block_offset + j) % kNumRingBlocks)[w] = 0;
                     *workspace.get_l2_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                 }
                 __syncwarp();
@@ -927,7 +932,7 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
                 ptx::fence_async_global();
             }
 
-            L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx), pool_block_idx / kNumRingBlocks);
+            L2KBlockDependency l2_k_block_dependency(L2KBlockDependency::get_mask_ptr(workspace, ring_block_idx), pool_block_idx / kNumRingBlocks);
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 if (task_info.block_phase == mega_moe::inference::BlockPhase::Linear2)
                     l2_k_block_dependency.wait(k_block_idx);
@@ -1640,7 +1645,7 @@ sm100_fp4_fp4_mega_moe_impl(void* y,
                 ptx::tma_store_wait<0>();
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
                 if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                    L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
+                    L2KBlockDependency::arrive(L2KBlockDependency::get_mask_ptr(workspace, ring_block_idx), n_block_idx);
 
                     // Increment L1 empty count for this physical slot (one per N block)
                     ptx::red_add(

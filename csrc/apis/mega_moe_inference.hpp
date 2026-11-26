@@ -194,9 +194,12 @@ static SymmBufferLayoutInfo build_symm_buffer_layout(
                 num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank));
         }
 
-        // Reject unsupported capacity before the SF expansion multiplies the ring size.
-        DG_HOST_ASSERT(num_ring_tokens <=
-                       layout::inference::MegaMoESignals::kNumMaxRingBlocks * layout::inference::kMinCandidateBlockM);
+        // Reject unsupported capacity before the SF expansion multiplies the ring size; NVFP4 uses
+        // several 64-bit L2 readiness mask words per ring block when `intermediate_hidden` exceeds 4096.
+        const int num_l2_mask_words = mma_kind == MmaKind::NVFP4 ?
+            ceil_div(ceil_div(intermediate_hidden * 2, 128), 64) : 1;
+        DG_HOST_ASSERT(num_ring_tokens / layout::inference::kMinCandidateBlockM <=
+                       static_cast<int>(layout::inference::MegaMoESignals::kNumMaxRingBlocks) / num_l2_mask_words);
         if (with_sf) {
             for (auto block_m: layout::inference::kCandidateBlockM) {
                 num_sf_ring_tokens = std::max(

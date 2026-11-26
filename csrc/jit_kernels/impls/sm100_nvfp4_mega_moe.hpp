@@ -63,23 +63,27 @@ static void sm100_nvfp4_mega_moe(
     const int shared_block_k = config.block_k / (shared_bf16 and not shared_full_k ? 2 : 1);
 
     // Make tensormap
+    // NOTES: wide routed boxes cover a two-tile stage (128-byte rows), use partial-row maps for valid rows, and load
+    // token scale factors in 128-token atoms (see the kernel's `kWideRoutedBox`)
     constexpr int kGranK = 16;
-    const int sf_smem_outer_dim = config.block_k / (kGranK * 4);
+    const int routed_box_k = config.block_k * (config.wide_routed_box ? 2 : 1);
+    const int sf_smem_outer_dim = routed_box_k / (kGranK * 4);
+    const int token_sf_box = config.wide_routed_box ? static_cast<int>(layout::inference::kNumNVFP4SFAtomTokens) : config.sf_block_m;
     const auto tensor_map_l1_acts = make_tma_2d_desc(l1_acts,
                                                      hidden, config.num_ring_tokens,
-                                                     config.block_k, config.load_block_m,
+                                                     routed_box_k, config.load_block_m,
                                                      static_cast<int>(l1_acts.stride(-2)),
-                                                     config.block_k / 2, 0, false, false);
+                                                     routed_box_k / 2, 0, false, false);
     const auto tensor_map_l1_acts_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l1_acts_sf,
                                                         config.num_sf_ring_tokens, hidden,
-                                                        config.sf_block_m, kGranK,
+                                                        token_sf_box, kGranK,
                                                         1, 0, 0, false,
                                                         sf_smem_outer_dim);
     const auto tensor_map_l1_weights = make_tma_2d_desc(l1_weights,
                                                         hidden, num_experts_per_rank * intermediate_hidden * 2,
-                                                        config.block_k, config.load_block_n,
+                                                        routed_box_k, config.load_block_n,
                                                         static_cast<int>(l1_weights.stride(-2)),
-                                                        config.block_k / 2, 0, false, false);
+                                                        routed_box_k / 2, 0, false, false);
     const auto tensor_map_l1_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l1_weights_sf,
                                                            intermediate_hidden * 2, hidden,
                                                            config.block_n, kGranK,
@@ -94,19 +98,19 @@ static void sm100_nvfp4_mega_moe(
                                                        32, 0, false, false);
     const auto tensor_map_l2_acts = make_tma_2d_desc(l2_acts,
                                                      intermediate_hidden, config.num_ring_tokens,
-                                                     config.block_k, config.load_block_m,
+                                                     routed_box_k, config.load_block_m,
                                                      static_cast<int>(l2_acts.stride(-2)),
-                                                     config.block_k / 2, 0, false, false);
+                                                     routed_box_k / 2, 0, false, false);
     const auto tensor_map_l2_acts_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l2_acts_sf,
                                                         config.num_sf_ring_tokens, intermediate_hidden,
-                                                        config.sf_block_m, kGranK,
+                                                        token_sf_box, kGranK,
                                                         1, 0, 0, false,
                                                         sf_smem_outer_dim);
     const auto tensor_map_l2_weights = make_tma_2d_desc(l2_weights,
                                                         intermediate_hidden, num_experts_per_rank * hidden,
-                                                        config.block_k, config.load_block_n,
+                                                        routed_box_k, config.load_block_n,
                                                         static_cast<int>(l2_weights.stride(-2)),
-                                                        config.block_k / 2, 0, false, false);
+                                                        routed_box_k / 2, 0, false, false);
     const auto tensor_map_l2_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l2_weights_sf,
                                                            hidden, intermediate_hidden,
                                                            config.block_n, kGranK,
@@ -175,14 +179,14 @@ static void sm100_nvfp4_mega_moe(
         const int num_rows = row_idx * kRowStep;
         partial_act_maps.maps[0][row_idx - 1] = make_tma_2d_desc(
             l1_acts, hidden, config.num_ring_tokens,
-            config.block_k, num_rows,
+            routed_box_k, num_rows,
             static_cast<int>(l1_acts.stride(-2)),
-            config.block_k / 2, 0, false, false);
+            routed_box_k / 2, 0, false, false);
         partial_act_maps.maps[1][row_idx - 1] = make_tma_2d_desc(
             l2_acts, intermediate_hidden, config.num_ring_tokens,
-            config.block_k, num_rows,
+            routed_box_k, num_rows,
             static_cast<int>(l2_acts.stride(-2)),
-            config.block_k / 2, 0, false, false);
+            routed_box_k / 2, 0, false, false);
         if (num_shared_experts > 0) {
             partial_act_maps.maps[2][row_idx - 1] = make_tma_2d_desc(
                 shared_l1_acts, hidden, num_max_tokens_per_rank,
@@ -203,6 +207,10 @@ static void sm100_nvfp4_mega_moe(
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->mutable_data_ptr<int>();
 
     const auto num_sms = runtime->get_num_sms();
+
+    // Optional per-task timeline for tuning: the address of a zeroed device buffer of
+    // `num_sms * (32 + 512 * 16)` uint32 words (see the kernel's `kTrace`)
+    const auto trace_ptr = deep_jit::get_env<int64_t>("DG_NVFP4_MOE_TRACE_PTR", 0);
 
     // Compile
     const auto kernel = jit->compile("sm100_nvfp4_mega_moe", std::format(R"(
@@ -230,6 +238,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {}, {}, {},
+        {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}
     >);
 }};
@@ -257,7 +266,12 @@ static void __instantiate_kernel() {{
         use_x_scales ? "true" : "false",
         config.compact_dispatch ? "true" : "false",
         config.batched_sf_pulls ? "true" : "false",
-        config.decode_shaped ? "true" : "false"));
+        config.decode_shaped ? "true" : "false",
+        config.num_task_group_m_blocks,
+        config.wide_routed_box ? "true" : "false",
+        config.num_two_tile_stages,
+        config.smem_size,
+        trace_ptr != 0 ? "true" : "false"));
 
     // Launch
     jit->launch(
@@ -273,6 +287,7 @@ static void __instantiate_kernel() {{
         l2_alpha.has_value() ? l2_alpha->const_data_ptr<float>() : nullptr,
         l2_activation_scale,
         num_tokens,
+        reinterpret_cast<uint32_t*>(trace_ptr),
         layout::SymBuffer<>(sym_buffer_ptrs, rank_idx),
         tensor_map_l1_acts,
         tensor_map_l1_acts_sf,
